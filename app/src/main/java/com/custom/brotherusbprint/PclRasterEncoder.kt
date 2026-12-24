@@ -23,7 +23,7 @@ object PclRasterEncoder {
     // PCL 5 logical page hardware origin at 300 DPI on Brother HL-2240:
     // 0.25" (75 px) from left/right edge, 0.167" / 4.2mm (50 px) from top/bottom edge.
     private const val LEFT_OFFSET_PX = 75
-    private const val TOP_OFFSET_PX = 50
+    private const val TOP_OFFSET_PX = 0
 
     private val PJL_HEADER =
         "\u001B%-12345X@PJL\r\n@PJL ENTER LANGUAGE = PCL\r\n".toByteArray(Charsets.US_ASCII)
