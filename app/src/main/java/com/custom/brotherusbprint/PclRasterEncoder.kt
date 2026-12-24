@@ -14,16 +14,43 @@ import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.pow
+import kotlin.math.roundToInt
+
+object PrintModePrefs {
+    private const val PREFS_NAME = "brother_usb_print_prefs"
+    private const val KEY_PHOTO_DITHER = "photo_dither_enabled"
+
+    fun isPhotoDitherEnabled(context: Context): Boolean {
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_PHOTO_DITHER, false)
+    }
+
+    fun setPhotoDitherEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_PHOTO_DITHER, enabled)
+            .apply()
+    }
+}
 
 object PclRasterEncoder {
 
     const val PAPER_SIZE_LETTER = 2
     const val PAPER_SIZE_A4 = 26
 
-    // PCL 5 logical page hardware origin at 300 DPI on Brother HL-2240:
-    // 0.25" (75 px) from left/right edge, 0.167" / 4.2mm (50 px) from top/bottom edge.
+    // Verified dead-centered PCL 5 offsets for Brother HL-2240 at 300 DPI
     private const val LEFT_OFFSET_PX = 75
     private const val TOP_OFFSET_PX = 0
+
+    // Laser dot-gain curve + clean black/white clipping for Photo Mode
+    private val GAMMA_LUT: IntArray = IntArray(256) { i ->
+        when {
+            i <= 8 -> 0
+            i >= 250 -> 255
+            else -> ((i / 255.0).pow(0.80) * 255.0).roundToInt().coerceIn(0, 255)
+        }
+    }
 
     private val PJL_HEADER =
         "\u001B%-12345X@PJL\r\n@PJL ENTER LANGUAGE = PCL\r\n".toByteArray(Charsets.US_ASCII)
@@ -34,13 +61,15 @@ object PclRasterEncoder {
 
     fun encode(
         bitmap: Bitmap,
-        paperSizeCode: Int = PAPER_SIZE_LETTER
+        paperSizeCode: Int = PAPER_SIZE_LETTER,
+        useDithering: Boolean = false
     ): ByteArray {
         return encodePage(
             bitmap = bitmap,
             paperSizeCode = paperSizeCode,
             includeJobHeader = true,
-            includeJobFooter = true
+            includeJobFooter = true,
+            useDithering = useDithering
         )
     }
 
@@ -48,7 +77,8 @@ object PclRasterEncoder {
         bitmap: Bitmap,
         paperSizeCode: Int = PAPER_SIZE_LETTER,
         includeJobHeader: Boolean = true,
-        includeJobFooter: Boolean = true
+        includeJobFooter: Boolean = true,
+        useDithering: Boolean = false
     ): ByteArray {
         val width = bitmap.width
         val height = bitmap.height
@@ -85,41 +115,94 @@ object PclRasterEncoder {
         val rowPixels = IntArray(printableWidth)
         val rowBytes = ByteArray(rowByteCount)
 
-        for (y in startY until (startY + printableHeight)) {
-            bitmap.getPixels(rowPixels, 0, printableWidth, startX, y, printableWidth, 1)
-            rowBytes.fill(0)
+        if (!useDithering) {
+            // Solid Black / Logo Mode: crisp 1-bit cutoff, zero halftone dots
+            for (rowIdx in 0 until printableHeight) {
+                val y = startY + rowIdx
+                bitmap.getPixels(rowPixels, 0, printableWidth, startX, y, printableWidth, 1)
+                rowBytes.fill(0)
 
-            for (x in 0 until printableWidth) {
-                val pixel = rowPixels[x]
-                val a = (pixel ushr 24) and 0xFF
-                val r = (pixel ushr 16) and 0xFF
-                val g = (pixel ushr 8) and 0xFF
-                val b = pixel and 0xFF
-
-                val effR: Int
-                val effG: Int
-                val effB: Int
-                if (a == 0xFF) {
-                    effR = r
-                    effG = g
-                    effB = b
-                } else {
-                    val invA = 255 - a
-                    effR = (r * a + 255 * invA) / 255
-                    effG = (g * a + 255 * invA) / 255
-                    effB = (b * a + 255 * invA) / 255
+                for (x in 0 until printableWidth) {
+                    val luminance = pixelLuminance(rowPixels[x])
+                    if (luminance < 128) {
+                        val byteIdx = x ushr 3
+                        rowBytes[byteIdx] = (rowBytes[byteIdx].toInt() or (0x80 ushr (x and 7))).toByte()
+                    }
                 }
 
-                val luminance = (77 * effR + 150 * effG + 29 * effB) ushr 8
-                if (luminance < 128) {
-                    val byteIdx = x ushr 3
-                    val bitMask = 0x80 ushr (x and 7)
-                    rowBytes[byteIdx] = (rowBytes[byteIdx].toInt() or bitMask).toByte()
-                }
+                out.write(rowCommandHeader)
+                out.write(rowBytes)
             }
+        } else {
+            // Photo / Grayscale Mode: serpentine Floyd-Steinberg halftoning
+            val rowLum = IntArray(printableWidth)
+            var currErr = IntArray(printableWidth + 2)
+            var nextErr = IntArray(printableWidth + 2)
 
-            out.write(rowCommandHeader)
-            out.write(rowBytes)
+            for (rowIdx in 0 until printableHeight) {
+                val y = startY + rowIdx
+                bitmap.getPixels(rowPixels, 0, printableWidth, startX, y, printableWidth, 1)
+                rowBytes.fill(0)
+
+                for (x in 0 until printableWidth) {
+                    rowLum[x] = GAMMA_LUT[pixelLuminance(rowPixels[x])]
+                }
+
+                val leftToRight = (rowIdx and 1) == 0
+                if (leftToRight) {
+                    for (x in 0 until printableWidth) {
+                        val oldVal = (rowLum[x] + currErr[x + 1]).coerceIn(0, 255)
+                        val newVal = if (oldVal < 128) {
+                            val byteIdx = x ushr 3
+                            rowBytes[byteIdx] = (rowBytes[byteIdx].toInt() or (0x80 ushr (x and 7))).toByte()
+                            0
+                        } else {
+                            255
+                        }
+                        val err = oldVal - newVal
+                        if (err != 0) {
+                            val e7 = (err * 7) / 16
+                            val e3 = (err * 3) / 16
+                            val e5 = (err * 5) / 16
+                            val e1 = err - e7 - e3 - e5
+                            currErr[x + 2] += e7
+                            nextErr[x] += e3
+                            nextErr[x + 1] += e5
+                            nextErr[x + 2] += e1
+                        }
+                    }
+                } else {
+                    for (x in printableWidth - 1 downTo 0) {
+                        val oldVal = (rowLum[x] + currErr[x + 1]).coerceIn(0, 255)
+                        val newVal = if (oldVal < 128) {
+                            val byteIdx = x ushr 3
+                            rowBytes[byteIdx] = (rowBytes[byteIdx].toInt() or (0x80 ushr (x and 7))).toByte()
+                            0
+                        } else {
+                            255
+                        }
+                        val err = oldVal - newVal
+                        if (err != 0) {
+                            val e7 = (err * 7) / 16
+                            val e3 = (err * 3) / 16
+                            val e5 = (err * 5) / 16
+                            val e1 = err - e7 - e3 - e5
+                            currErr[x] += e7
+                            nextErr[x + 2] += e3
+                            nextErr[x + 1] += e5
+                            nextErr[x] += e1
+                        }
+                    }
+                }
+
+                val tmp = currErr
+                currErr = nextErr
+                nextErr = tmp
+                nextErr.fill(0)
+
+                out.write(rowCommandHeader)
+                out.write(rowBytes)
+            }
         }
 
         out.write(PCL_RASTER_END)
@@ -132,13 +215,35 @@ object PclRasterEncoder {
 
         return out.toByteArray()
     }
+
+    private fun pixelLuminance(pixel: Int): Int {
+        val a = (pixel ushr 24) and 0xFF
+        val r = (pixel ushr 16) and 0xFF
+        val g = (pixel ushr 8) and 0xFF
+        val b = pixel and 0xFF
+
+        val effR: Int
+        val effG: Int
+        val effB: Int
+        if (a == 0xFF) {
+            effR = r
+            effG = g
+            effB = b
+        } else {
+            val invA = 255 - a
+            effR = (r * a + 255 * invA) / 255
+            effG = (g * a + 255 * invA) / 255
+            effB = (b * a + 255 * invA) / 255
+        }
+        return (77 * effR + 150 * effG + 29 * effB) ushr 8
+    }
 }
 
 object UsbPrinterTransport {
 
     const val BROTHER_VENDOR_ID = 1273
-    const val HL2240_PRODUCT_ID = 69      // 0x0045 (Brother HL-2240 series)
-    private const val HL2240_ALT_PRODUCT_ID = 42 // 0x002A
+    const val HL2240_PRODUCT_ID = 69
+    private const val HL2240_ALT_PRODUCT_ID = 42
     const val PRINTER_SUBCLASS = 1
     const val ACTION_USB_PERMISSION = "com.custom.brotherusbprint.USB_PERMISSION"
 
