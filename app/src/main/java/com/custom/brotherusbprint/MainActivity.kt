@@ -20,6 +20,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.widget.SwitchCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.IntentCompat
 import java.text.SimpleDateFormat
@@ -33,6 +34,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var usbManager: UsbManager
     private lateinit var statusTextView: TextView
     private lateinit var detailTextView: TextView
+    private lateinit var ditherSwitch: SwitchCompat
+    private lateinit var modeHintTextView: TextView
     private lateinit var requestPermissionButton: Button
     private lateinit var openPrintSettingsButton: Button
     private lateinit var printTestPageButton: Button
@@ -124,8 +127,27 @@ class MainActivity : AppCompatActivity() {
 
         detailTextView = TextView(this).apply {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            setPadding(0, 0, 0, dp(20))
+            setPadding(0, 0, 0, dp(16))
         }
+
+        val isPhotoMode = PrintModePrefs.isPhotoDitherEnabled(this)
+
+        ditherSwitch = SwitchCompat(this).apply {
+            text = "Photo / Grayscale Mode"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            setTypeface(typeface, Typeface.BOLD)
+            isChecked = isPhotoMode
+            setOnCheckedChangeListener { _, checked ->
+                PrintModePrefs.setPhotoDitherEnabled(this@MainActivity, checked)
+                updateModeHint(checked)
+            }
+        }
+
+        modeHintTextView = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setPadding(0, dp(4), 0, dp(20))
+        }
+        updateModeHint(isPhotoMode)
 
         requestPermissionButton = Button(this).apply {
             text = "Request USB Permission"
@@ -157,6 +179,11 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        val fullWidthParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        )
+
         val buttonParams = LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
             LinearLayout.LayoutParams.WRAP_CONTENT
@@ -167,6 +194,8 @@ class MainActivity : AppCompatActivity() {
         root.addView(titleView)
         root.addView(statusTextView)
         root.addView(detailTextView)
+        root.addView(ditherSwitch, fullWidthParams)
+        root.addView(modeHintTextView, fullWidthParams)
         root.addView(requestPermissionButton, buttonParams)
         root.addView(openPrintSettingsButton, buttonParams)
         root.addView(printTestPageButton, buttonParams)
@@ -175,6 +204,18 @@ class MainActivity : AppCompatActivity() {
             addView(root)
         }
         setContentView(scrollView)
+    }
+
+    private fun updateModeHint(photoMode: Boolean) {
+        if (photoMode) {
+            modeHintTextView.text =
+                "Active: Photo / Grayscale Mode — smooth halftone shading for photos & rich PDFs."
+            modeHintTextView.setTextColor(Color.rgb(21, 101, 192))
+        } else {
+            modeHintTextView.text =
+                "Active: Solid Black / Logo Mode — razor-sharp 100% solid fills with zero halftone dots."
+            modeHintTextView.setTextColor(Color.rgb(55, 71, 79))
+        }
     }
 
     private fun handleUsbIntent(intent: Intent?) {
@@ -196,7 +237,7 @@ class MainActivity : AppCompatActivity() {
             statusTextView.text = "Status: Printer Not Detected"
             statusTextView.setTextColor(Color.rgb(180, 35, 24))
             detailTextView.text =
-                "Connect a Brother HL-2240 (VID 04F9 / PID 002A) or USB Printer Class " +
+                "Connect a Brother HL-2240 (VID 04F9 / PID 0045) or USB Printer Class " +
                 "device via USB OTG and power it on."
             requestPermissionButton.isEnabled = false
             printTestPageButton.isEnabled = false
@@ -253,21 +294,25 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
+        val useDithering = PrintModePrefs.isPhotoDitherEnabled(this)
+
         printTestPageButton.isEnabled = false
         printTestPageButton.text = "Printing Test Page..."
 
         testPrintExecutor.execute {
-            val bitmap = createTestPageBitmap(device)
+            val bitmap = createTestPageBitmap(device, useDithering)
             try {
                 val pclData = PclRasterEncoder.encode(
                     bitmap = bitmap,
-                    paperSizeCode = PclRasterEncoder.PAPER_SIZE_LETTER
+                    paperSizeCode = PclRasterEncoder.PAPER_SIZE_LETTER,
+                    useDithering = useDithering
                 )
                 UsbPrinterTransport.sendPayload(usbManager, device, pclData)
+                val modeName = if (useDithering) "Photo" else "Logo"
                 runOnUiThread {
                     Toast.makeText(
                         this,
-                        "Test page sent (${pclData.size / 1024} KB PCL raster).",
+                        "Test page sent (${pclData.size / 1024} KB — $modeName mode).",
                         Toast.LENGTH_LONG
                     ).show()
                 }
@@ -289,7 +334,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun createTestPageBitmap(device: UsbDevice): Bitmap {
+    private fun createTestPageBitmap(device: UsbDevice, useDithering: Boolean): Bitmap {
         val width = 2550
         val height = 3300
         val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
@@ -326,7 +371,7 @@ class MainActivity : AppCompatActivity() {
             "Device:     ${UsbPrinterTransport.displayNameFor(device)}",
             "USB IDs:    VID=0x${String.format(Locale.US, "%04X", device.vendorId)} PID=0x${String.format(Locale.US, "%04X", device.productId)}",
             "Resolution: 300 x 300 DPI (2550 x 3300 px)",
-            "Protocol:   PJL + PCL 5 Uncompressed 1-bit Raster",
+            "Mode:       ${if (useDithering) "Photo / Grayscale (Dithered)" else "Solid Black / Logo (Hard 1-bit)"}",
             "Timestamp:  $timestamp"
         )
         for (line in lines) {
@@ -334,14 +379,24 @@ class MainActivity : AppCompatActivity() {
             canvas.drawText(line, 240f, y, bodyPaint)
         }
 
+        // 5-step grayscale ramp to verify Logo Mode vs Photo Mode
+        val rampTop = y + 120f
+        val shades = intArrayOf(0, 64, 128, 192, 224)
+        val stepWidth = (width - 480f) / shades.size
+        val shadePaint = Paint().apply { style = Paint.Style.FILL }
+        for (i in shades.indices) {
+            val s = shades[i]
+            shadePaint.color = Color.rgb(s, s, s)
+            val left = 240f + i * stepWidth
+            canvas.drawRect(left, rampTop, left + stepWidth, rampTop + 100f, shadePaint)
+        }
+        canvas.drawRect(240f, rampTop, width - 240f, rampTop + 100f, borderPaint)
+
         val fillPaint = Paint().apply {
             color = Color.BLACK
             style = Paint.Style.FILL
         }
-        val barTop = y + 140f
-        canvas.drawRect(240f, barTop, width - 240f, barTop + 80f, fillPaint)
-
-        val gridTop = barTop + 160f
+        val gridTop = rampTop + 180f
         val cellSize = 60f
         for (row in 0 until 8) {
             for (col in 0 until 34) {
