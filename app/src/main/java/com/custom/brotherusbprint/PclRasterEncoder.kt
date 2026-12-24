@@ -20,6 +20,11 @@ object PclRasterEncoder {
     const val PAPER_SIZE_LETTER = 2
     const val PAPER_SIZE_A4 = 26
 
+    // PCL 5 logical page hardware origin at 300 DPI on Brother HL-2240:
+    // 0.25" (75 px) from left/right edge, 0.167" / 4.2mm (50 px) from top/bottom edge.
+    private const val LEFT_OFFSET_PX = 75
+    private const val TOP_OFFSET_PX = 50
+
     private val PJL_HEADER =
         "\u001B%-12345X@PJL\r\n@PJL ENTER LANGUAGE = PCL\r\n".toByteArray(Charsets.US_ASCII)
     private val PCL_RESET = "\u001BE".toByteArray(Charsets.US_ASCII)
@@ -49,9 +54,14 @@ object PclRasterEncoder {
         val height = bitmap.height
         require(width > 0 && height > 0) { "Bitmap dimensions must be positive." }
 
-        val rowByteCount = (width + 7) ushr 3
+        val startX = if (width > LEFT_OFFSET_PX * 2) LEFT_OFFSET_PX else 0
+        val printableWidth = width - (startX * 2)
+        val startY = if (height > TOP_OFFSET_PX * 2) TOP_OFFSET_PX else 0
+        val printableHeight = height - (startY * 2)
+
+        val rowByteCount = (printableWidth + 7) ushr 3
         val rowCommandHeader = "\u001B*b${rowByteCount}W".toByteArray(Charsets.US_ASCII)
-        val estimatedSize = 256 + height * (rowCommandHeader.size + rowByteCount)
+        val estimatedSize = 256 + printableHeight * (rowCommandHeader.size + rowByteCount)
         val out = ByteArrayOutputStream(estimatedSize)
 
         if (includeJobHeader) {
@@ -72,14 +82,14 @@ object PclRasterEncoder {
         }.toByteArray(Charsets.US_ASCII)
         out.write(pageSetup)
 
-        val rowPixels = IntArray(width)
+        val rowPixels = IntArray(printableWidth)
         val rowBytes = ByteArray(rowByteCount)
 
-        for (y in 0 until height) {
-            bitmap.getPixels(rowPixels, 0, width, 0, y, width, 1)
+        for (y in startY until (startY + printableHeight)) {
+            bitmap.getPixels(rowPixels, 0, printableWidth, startX, y, printableWidth, 1)
             rowBytes.fill(0)
 
-            for (x in 0 until width) {
+            for (x in 0 until printableWidth) {
                 val pixel = rowPixels[x]
                 val a = (pixel ushr 24) and 0xFF
                 val r = (pixel ushr 16) and 0xFF
@@ -127,7 +137,8 @@ object PclRasterEncoder {
 object UsbPrinterTransport {
 
     const val BROTHER_VENDOR_ID = 1273
-    const val HL2240_PRODUCT_ID = 42
+    const val HL2240_PRODUCT_ID = 69      // 0x0045 (Brother HL-2240 series)
+    private const val HL2240_ALT_PRODUCT_ID = 42 // 0x002A
     const val PRINTER_SUBCLASS = 1
     const val ACTION_USB_PERMISSION = "com.custom.brotherusbprint.USB_PERMISSION"
 
@@ -140,7 +151,8 @@ object UsbPrinterTransport {
     )
 
     fun isBrotherHl2240(device: UsbDevice): Boolean {
-        return device.vendorId == BROTHER_VENDOR_ID && device.productId == HL2240_PRODUCT_ID
+        return device.vendorId == BROTHER_VENDOR_ID &&
+            (device.productId == HL2240_PRODUCT_ID || device.productId == HL2240_ALT_PRODUCT_ID)
     }
 
     fun isSupportedPrinter(device: UsbDevice): Boolean {
