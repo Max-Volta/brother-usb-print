@@ -150,6 +150,8 @@ class BrotherUsbPrintService : PrintService() {
                 throw UsbPrinterTransport.JobCancelledException()
             }
 
+            val useDithering = PrintModePrefs.isPhotoDitherEnabled(this)
+
             val pdfFile = File.createTempFile("brother_job_", ".pdf", cacheDir)
             tempPdfFile = pdfFile
             sourcePfd.use { pfd ->
@@ -210,7 +212,8 @@ class BrotherUsbPrintService : PrintService() {
                                         bitmap = bitmap,
                                         paperSizeCode = paperSizeCode,
                                         includeJobHeader = isFirstPage,
-                                        includeJobFooter = isLastPage
+                                        includeJobFooter = isLastPage,
+                                        useDithering = useDithering
                                     )
                                 } finally {
                                     bitmap.recycle()
